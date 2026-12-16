@@ -8,7 +8,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Optional
+from typing import TYPE_CHECKING, Final, Optional, Protocol
 
 from fastapi import HTTPException, status
 from pydantic import TypeAdapter
@@ -27,7 +27,7 @@ from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.utils import PrismaClient
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories.object_permission_repository import ObjectPermissionRepository
-from litellm.repositories.prisma_protocols import DatabaseClient
+from litellm.repositories.prisma_protocols import DatabaseClient, TableActions
 from litellm.repositories.table_repositories import MCPServerRepository
 
 if TYPE_CHECKING:
@@ -84,6 +84,86 @@ async def attach_object_permission_to_dict(
 class ObjectPermissionUpsert:
     object_permission_id: str
     record: dict[str, object]
+
+
+class ObjectPermissionTx(Protocol):
+    async def query_raw(self, query: str, *args: object) -> Sequence[Mapping[str, object]]: ...
+
+    @property
+    def litellm_objectpermissiontable(self) -> "TableActions[prisma_models.LiteLLM_ObjectPermissionTable]": ...
+
+    @property
+    def litellm_mcpservertable(self) -> "TableActions[prisma_models.LiteLLM_MCPServerTable]": ...
+
+
+_LOCK_OBJECT_PERMISSION_SQL: Final = (
+    'SELECT object_permission_id FROM "LiteLLM_ObjectPermissionTable" WHERE object_permission_id = $1 FOR UPDATE'
+)
+
+
+async def _lock_and_read_object_permission(
+    tx: ObjectPermissionTx,
+    object_permission_id: str,
+) -> "prisma_models.LiteLLM_ObjectPermissionTable | None":
+    await tx.query_raw(_LOCK_OBJECT_PERMISSION_SQL, object_permission_id)
+    return await tx.litellm_objectpermissiontable.find_unique(
+        where={"object_permission_id": object_permission_id},
+    )
+
+
+async def upsert_object_permission_in_tx(
+    tx: ObjectPermissionTx,
+    new_object_permission: Mapping[str, object],
+    existing_object_permission_id: str | None,
+    *,
+    can_grant_apps: bool = False,
+    enforce_all_proxy_mcp_admin_only: bool = False,
+    is_proxy_admin: bool = False,
+) -> str:
+    object_permission_id: Final = existing_object_permission_id or str(uuid.uuid4())
+    existing_object_permission: Final = (
+        await _lock_and_read_object_permission(tx, object_permission_id)
+        if existing_object_permission_id is not None
+        else None
+    )
+    existing_fields: Final[Mapping[str, object]] = (
+        existing_object_permission.model_dump(exclude_unset=True, exclude_none=True)
+        if existing_object_permission is not None
+        else {}
+    )
+    if enforce_all_proxy_mcp_admin_only:
+        _check_all_proxy_mcp_servers_grant(
+            new_object_permission.get("mcp_servers"), existing_fields.get("mcp_servers"), is_proxy_admin
+        )
+    reject_app_grant_change(new_object_permission.get("apps"), existing_fields.get("apps"), can_grant_apps)
+    await reject_ambiguous_mcp_tool_permission_keys(
+        new_mcp_tool_permissions=new_object_permission.get("mcp_tool_permissions"),
+        existing_mcp_tool_permissions=existing_fields.get("mcp_tool_permissions"),
+        prisma_client=None,
+        mcp_server_table=tx.litellm_mcpservertable,
+    )
+    merged: Final = {
+        k: v
+        for k, v in (
+            *existing_fields.items(),
+            *new_object_permission.items(),
+            ("object_permission_id", object_permission_id),
+        )
+        if can_grant_apps or k != "apps"
+    }
+    record: Final = {
+        **merged,
+        **(
+            {"mcp_tool_permissions": safe_dumps(merged["mcp_tool_permissions"])}
+            if "mcp_tool_permissions" in merged
+            else {}
+        ),
+    }
+    row: Final = await tx.litellm_objectpermissiontable.upsert(
+        where={"object_permission_id": object_permission_id},
+        data={"create": record, "update": record},
+    )
+    return row.object_permission_id
 
 
 async def prepare_object_permission_upsert(
@@ -145,7 +225,7 @@ async def prepare_object_permission_upsert(
 _DECODED_JSON: Final = TypeAdapter(object)
 
 
-def _object_permission_mapping(raw: object) -> Mapping[str, object]:
+def object_permission_mapping(raw: object) -> Mapping[str, object]:
     decoded: Final = _DECODED_JSON.validate_python(json.loads(raw)) if isinstance(raw, str) else raw
     mapping: Final = as_str_mapping(decoded)
     return mapping if mapping is not None and isinstance(decoded, dict) else {}
@@ -195,7 +275,7 @@ async def handle_update_object_permission_common(
         return None
 
     upsert: Final = await prepare_object_permission_upsert(
-        new_object_permission=_object_permission_mapping(raw_object_permission),
+        new_object_permission=object_permission_mapping(raw_object_permission),
         existing_object_permission_id=existing_object_permission_id,
         prisma_client=prisma_client,
         can_grant_apps=can_grant_apps,
@@ -295,12 +375,21 @@ def _mcp_server_identifier_matches(server: object, identifier: str) -> bool:
 async def _get_db_mcp_servers_by_identifiers(
     identifiers: AbstractSet[str],
     prisma_client: DatabaseClient | None,
+    *,
+    mcp_server_table: "TableActions[prisma_models.LiteLLM_MCPServerTable] | None" = None,
 ) -> "Sequence[prisma_models.LiteLLM_MCPServerTable]":
-    if prisma_client is None or not identifiers:
+    if not identifiers:
+        return []
+    table: Final = (
+        mcp_server_table
+        if mcp_server_table is not None
+        else (MCPServerRepository(prisma_client).table if prisma_client is not None else None)
+    )
+    if table is None:
         return []
 
     identifier_list: Final = list(identifiers)
-    return await MCPServerRepository(prisma_client).table.find_many(
+    return await table.find_many(
         where={
             "OR": [
                 {"server_id": {"in": identifier_list}},
@@ -314,6 +403,8 @@ async def _get_db_mcp_servers_by_identifiers(
 async def _resolve_mcp_server_identifiers_to_ids(
     identifiers: AbstractSet[str],
     prisma_client: DatabaseClient | None,
+    *,
+    mcp_server_table: "TableActions[prisma_models.LiteLLM_MCPServerTable] | None" = None,
 ) -> dict[str, set[str]]:
     """
     Resolve MCP permission entries written as server_id, alias, or server_name
@@ -334,6 +425,7 @@ async def _resolve_mcp_server_identifiers_to_ids(
     for server in await _get_db_mcp_servers_by_identifiers(
         identifiers=identifiers,
         prisma_client=prisma_client,
+        mcp_server_table=mcp_server_table,
     ):
         server_id = server.server_id
         if not server_id:
@@ -371,6 +463,8 @@ async def reject_ambiguous_mcp_tool_permission_keys(
     new_mcp_tool_permissions: object,
     existing_mcp_tool_permissions: object,
     prisma_client: DatabaseClient | None,
+    *,
+    mcp_server_table: "TableActions[prisma_models.LiteLLM_MCPServerTable] | None" = None,
 ) -> None:
     """
     A name or alias shared by several MCP servers cannot key ``mcp_tool_permissions``:
@@ -387,6 +481,7 @@ async def reject_ambiguous_mcp_tool_permission_keys(
     resolved: Final = await _resolve_mcp_server_identifiers_to_ids(
         identifiers=frozenset(identifier for identifier, tools in requested.items() if stored.get(identifier) != tools),
         prisma_client=prisma_client,
+        mcp_server_table=mcp_server_table,
     )
     collisions: Final = "; ".join(
         f"'{identifier}' matches MCP servers {sorted(server_ids)}"
@@ -567,6 +662,24 @@ async def reject_clearing_app_grants(
         raise _app_grant_denied()
 
 
+def _check_all_proxy_mcp_servers_grant(
+    requested_mcp_servers: object,
+    existing_mcp_servers: object,
+    is_proxy_admin: bool,
+) -> None:
+    sentinel: Final = SpecialMCPServerName.all_proxy_servers.value
+    if is_proxy_admin or not isinstance(requested_mcp_servers, list) or sentinel not in requested_mcp_servers:
+        return
+    if isinstance(existing_mcp_servers, list) and sentinel in existing_mcp_servers:
+        return
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail={
+            "error": "Only a proxy admin can grant a team access to all proxy MCP servers ('all-proxy-mcpservers')."
+        },
+    )
+
+
 async def enforce_all_proxy_mcp_servers_grant_is_admin_only(
     requested_mcp_servers: list[str] | None,
     existing_object_permission_id: str | None,
@@ -590,13 +703,10 @@ async def enforce_all_proxy_mcp_servers_grant_is_admin_only(
         object_permission_id=existing_object_permission_id,
         prisma_client=prisma_client,
     )
-    if sentinel in existing_mcp_servers:
-        return
-    raise HTTPException(
-        status_code=status.HTTP_403_FORBIDDEN,
-        detail={
-            "error": "Only a proxy admin can grant a team access to all proxy MCP servers ('all-proxy-mcpservers')."
-        },
+    _check_all_proxy_mcp_servers_grant(
+        requested_mcp_servers=requested_mcp_servers,
+        existing_mcp_servers=existing_mcp_servers,
+        is_proxy_admin=is_proxy_admin,
     )
 
 

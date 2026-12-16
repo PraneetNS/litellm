@@ -230,11 +230,14 @@ from litellm.proxy.management_helpers.audit_logs import with_audit_actor
 from litellm.proxy.management_helpers.batch_allocation_guard import reject_batch_allocations_over_proxy_pools
 from litellm.proxy.management_helpers.budget_limits_usage import build_budget_limits_usage
 from litellm.proxy.management_helpers.object_permission_utils import (  # noqa: F401  # legacy module exports
+    ObjectPermissionTx,
     _set_object_permission,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     enforce_all_proxy_mcp_servers_grant_is_admin_only,
     handle_update_object_permission_common,
     invalidate_cached_object_permissions,
+    object_permission_mapping,
     set_object_permission,
+    upsert_object_permission_in_tx,
 )
 from litellm.proxy.management_helpers.ptu_share_guard import raise_if_teams_hold_ptu_shares
 from litellm.proxy.management_helpers.team_member_permission_checks import (
@@ -527,9 +530,44 @@ class _TeamBudgetGuardWhere(_TeamIdWhere):
     organization_id: ReadOnly[str | None]
 
 
-class _TeamUpdateTx(BudgetLimitsTransaction, Protocol):
+class _TeamUpdateTx(BudgetLimitsTransaction, ObjectPermissionTx, Protocol):
     @property
     def litellm_teamtable(self) -> "TableActions[prisma_models.LiteLLM_TeamTable]": ...
+
+
+@dataclass(frozen=True, slots=True)
+class _TeamObjectPermissionUpdate:
+    new_object_permission: Mapping[str, object]
+    can_grant_apps: bool
+    is_proxy_admin: bool
+
+
+_LOCK_TEAM_FOR_PERMISSION_UPDATE_SQL: Final = (
+    'SELECT object_permission_id FROM "LiteLLM_TeamTable" WHERE team_id = $1 FOR UPDATE'
+)
+_TEAM_ROW_MISSING: Final = object()
+
+
+def _build_team_object_permission_update(
+    updated_kv: Mapping[str, object],
+    is_proxy_admin: bool,
+) -> _TeamObjectPermissionUpdate | None:
+    raw_object_permission: Final = updated_kv.get("object_permission")
+    if raw_object_permission is None:
+        return None
+    return _TeamObjectPermissionUpdate(
+        new_object_permission=object_permission_mapping(raw_object_permission),
+        can_grant_apps=is_proxy_admin,
+        is_proxy_admin=is_proxy_admin,
+    )
+
+
+async def _lock_team_permission_id(tx: _TeamUpdateTx, team_id: str) -> str | None | object:
+    locked_rows: Final = await tx.query_raw(_LOCK_TEAM_FOR_PERMISSION_UPDATE_SQL, team_id)
+    if not locked_rows:
+        return _TEAM_ROW_MISSING
+    raw_permission_id: Final = locked_rows[0].get("object_permission_id")
+    return raw_permission_id if isinstance(raw_permission_id, str) else None
 
 
 class _MemberDeleteTx(Protocol):
@@ -1643,14 +1681,42 @@ async def _write_team_update(
     team_update_data: Mapping[str, object],
     max_budget_guard: _MaxBudgetGuard | None,
     original_windows: Sequence[BudgetLimitEntry] | None,
+    object_permission_update: _TeamObjectPermissionUpdate | None = None,
 ) -> "prisma_models.LiteLLM_TeamTable | None":
-    if ("budget_limits" in team_update_data or "budget_duration" in team_update_data) and prisma_client is not None:
+    needs_budget_rebase: Final = "budget_limits" in team_update_data or "budget_duration" in team_update_data
+    if object_permission_update is not None and prisma_client is None:
+        raise ValueError("Prisma client not found")
+    if (needs_budget_rebase or object_permission_update is not None) and prisma_client is not None:
         async with prisma_client.tx() as tx_ctx:
             tx: Final = cast("_TeamUpdateTx", tx_ctx)  # cast-ok: transaction exposes the same table actions
-            rebased: Final = await rebase_budget_limits_update(
-                tx, "LiteLLM_TeamTable", team_id, original_windows, team_update_data
+            current_permission_id: Final = (
+                await _lock_team_permission_id(tx, team_id) if object_permission_update is not None else None
             )
-            return await _write_team_update_on_table(tx.litellm_teamtable, team_id, rebased, max_budget_guard)
+            if object_permission_update is not None and current_permission_id is _TEAM_ROW_MISSING:
+                return None
+            rebased: Final = (
+                await rebase_budget_limits_update(tx, "LiteLLM_TeamTable", team_id, original_windows, team_update_data)
+                if needs_budget_rebase
+                else team_update_data
+            )
+            write_data: Final = (
+                {
+                    **rebased,
+                    "object_permission_id": await upsert_object_permission_in_tx(
+                        tx=tx,
+                        new_object_permission=object_permission_update.new_object_permission,
+                        existing_object_permission_id=current_permission_id
+                        if isinstance(current_permission_id, str)
+                        else None,
+                        can_grant_apps=object_permission_update.can_grant_apps,
+                        enforce_all_proxy_mcp_admin_only=True,
+                        is_proxy_admin=object_permission_update.is_proxy_admin,
+                    ),
+                }
+                if object_permission_update is not None
+                else rebased
+            )
+            return await _write_team_update_on_table(tx.litellm_teamtable, team_id, write_data, max_budget_guard)
     return await _write_team_update_on_table(_team_db(prisma_client), team_id, team_update_data, max_budget_guard)
 
 
@@ -3212,19 +3278,16 @@ async def update_team(
                 user_api_key_cache=user_api_key_cache,
             )
 
-        # Check object permission
-        if data.object_permission is not None:
-            await enforce_all_proxy_mcp_servers_grant_is_admin_only(
-                requested_mcp_servers=data.object_permission.mcp_servers,
-                existing_object_permission_id=existing_team_row.object_permission_id,
-                is_proxy_admin=user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN,
-                prisma_client=prisma_client,
+        object_permission_update: Final = (
+            _build_team_object_permission_update(
+                updated_kv,
+                user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN,
             )
-            updated_kv = await handle_update_object_permission(
-                data_json=updated_kv,
-                existing_team_row=existing_team_row,
-                can_grant_apps=user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN,
-            )
+            if data.object_permission is not None
+            else None
+        )
+        if data.object_permission is not None and "object_permission" in updated_kv:
+            del updated_kv["object_permission"]
 
         # update team metadata fields
         update_metadata_fields(updated_kv=updated_kv)
@@ -3251,7 +3314,12 @@ async def update_team(
         updated_kv = prisma_client.jsonify_team_object(db_data=updated_kv)
         team_update_data: Final[Mapping[str, object]] = updated_kv
         team_row: Final = await _write_team_update(
-            prisma_client, data.team_id, team_update_data, max_budget_guard, existing_team.budget_limits
+            prisma_client,
+            data.team_id,
+            team_update_data,
+            max_budget_guard,
+            existing_team.budget_limits,
+            object_permission_update=object_permission_update,
         )
 
         if team_row is None or team_row.team_id is None:
@@ -3259,6 +3327,8 @@ async def update_team(
                 status_code=400,
                 detail={"error": f"Team doesn't exist. Got={team_row}"},
             )
+        if object_permission_update is not None and team_row.object_permission_id is not None:
+            updated_kv["object_permission_id"] = team_row.object_permission_id
 
         verbose_proxy_logger.info("Successfully updated team - %s, info", team_row.team_id)
         await sync_team_access_group_membership(prisma_client=prisma_client, team_id=team_row.team_id)

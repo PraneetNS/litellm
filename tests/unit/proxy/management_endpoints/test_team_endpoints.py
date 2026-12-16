@@ -20727,3 +20727,64 @@ async def test_check_org_team_limits_expands_org_access_groups(
         assert exc_info.value.status_code == 400
         assert team_models[0] in str(exc_info.value.detail)
 
+
+@pytest.mark.asyncio
+async def test_write_team_update_locks_team_before_object_permission_and_returns_none_if_team_vanished() -> None:
+    from litellm.proxy.management_endpoints.team_endpoints import (
+        _TeamObjectPermissionUpdate,
+        _write_team_update,
+    )
+
+    events: Final[list[str]] = []
+    stored_perm: Final = MagicMock()
+    stored_perm.model_dump.return_value = {"object_permission_id": "perm-locked", "agents": ["agent-1"]}
+
+    database: Final = MagicMock()
+    tx: Final = database.tx.return_value.__aenter__.return_value
+
+    async def query_raw(sql: str, *args: object) -> list[dict[str, object]]:
+        if "LiteLLM_TeamTable" in sql and "FOR UPDATE" in sql:
+            events.append("lock_team")
+            return [{"object_permission_id": "perm-locked"}]
+        if "LiteLLM_ObjectPermissionTable" in sql and "FOR UPDATE" in sql:
+            events.append("lock_permission")
+            return [{"object_permission_id": "perm-locked"}]
+        return []
+
+    tx.query_raw = AsyncMock(side_effect=query_raw)
+    tx.litellm_objectpermissiontable.find_unique = AsyncMock(return_value=stored_perm)
+    tx.litellm_objectpermissiontable.upsert = AsyncMock(
+        side_effect=lambda **kwargs: (
+            events.append("upsert_permission"),
+            MagicMock(object_permission_id="perm-locked"),
+        )[1]
+    )
+    tx.litellm_mcpservertable.find_many = AsyncMock(return_value=[])
+    tx.litellm_teamtable.update = AsyncMock(
+        side_effect=lambda **kwargs: (
+            events.append("update_team"),
+            LiteLLM_TeamTable(team_id="team-1", object_permission_id="perm-locked"),
+        )[1]
+    )
+
+    perm_update: Final = _TeamObjectPermissionUpdate(
+        new_object_permission={"vector_stores": ["vs-1"]},
+        can_grant_apps=True,
+        is_proxy_admin=True,
+    )
+    updated: Final = await _write_team_update(
+        database, "team-1", {"team_alias": "renamed"}, None, None, object_permission_update=perm_update
+    )
+    assert updated is not None
+    assert events == ["lock_team", "lock_permission", "upsert_permission", "update_team"]
+    assert tx.litellm_teamtable.update.call_args.kwargs["data"]["object_permission_id"] == "perm-locked"
+
+    tx.query_raw = AsyncMock(return_value=[])
+    tx.litellm_objectpermissiontable.upsert.reset_mock()
+    missing: Final = await _write_team_update(
+        database, "vanished-team", {"team_alias": "renamed"}, None, None, object_permission_update=perm_update
+    )
+    assert missing is None
+    tx.litellm_objectpermissiontable.upsert.assert_not_called()
+
+
