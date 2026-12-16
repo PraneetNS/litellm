@@ -17,9 +17,9 @@ _PARENT_HEADER: Final = re.compile(
     rf"\A=== THREAD PARENT MESSAGE ===\n"
     rf"From: [^\n]*\nTime: [^\n]*\nMessage TS: (?P<ts>{_TIMESTAMP_PATTERN})\n"
 )
+_REPLIES_HEADER: Final = re.compile(r"\n\n=== THREAD REPLIES \((?P<declared>[1-9][0-9]*) total\) ===\n\n")
 _REPLY_HEADER: Final = re.compile(
-    rf"(?m)^(?:=== THREAD REPLIES \((?P<declared>[1-9][0-9]*) total\) ===\n\n)?"
-    rf"--- Reply (?P<index>[1-9][0-9]*) of (?P<total>[1-9][0-9]*) ---\n"
+    rf"(?m)^--- Reply (?P<index>[1-9][0-9]*) of (?P<total>[1-9][0-9]*) ---\n"
     rf"From: [^\n]*\nTime: [^\n]*\nMessage TS: (?P<ts>{_TIMESTAMP_PATTERN})\n"
 )
 _NO_REPLIES: Final = "\n\nNo thread messages\n"
@@ -44,7 +44,9 @@ class Slack:
 
     def thread_request(self) -> ToolRequest:
         return ToolRequest(
-            "slack_read_thread", {"channel_id": self.channel_id, "message_ts": self.thread_ts}, strict_result=True
+            "slack_read_thread",
+            {"channel_id": self.channel_id, "message_ts": self.thread_ts, "response_format": "concise"},
+            strict_result=True,
         )
 
 
@@ -74,8 +76,8 @@ def _rendered_text(raw: str) -> str:
     if not raw.lstrip().startswith("{"):
         return raw
     try:
-        decoded: Final = json.loads(raw, object_pairs_hook=_unique_fields)
-        return _RenderedEnvelope.model_validate(decoded).messages
+        json.loads(raw, object_pairs_hook=_unique_fields)
+        return _RenderedEnvelope.model_validate_json(raw).messages
     except (JSONDecodeError, ValueError):
         raise ValueError("invalid Slack thread body") from None
 
@@ -84,17 +86,16 @@ def _message_text(segment: str) -> str:
     return segment.strip("\n")
 
 
-def _reply_rows(rendered: str, matches: tuple[re.Match[str], ...]) -> tuple[tuple[str, str], ...]:
+def _reply_rows(reply_text: str, matches: tuple[re.Match[str], ...], declared: int) -> tuple[tuple[str, str], ...]:
     totals: Final = tuple(int(match.group("total")) for match in matches)
     indices: Final = tuple(int(match.group("index")) for match in matches)
-    declared: Final = tuple(int(value) for match in matches if (value := match.group("declared")) is not None)
     expected: Final = tuple(range(1, len(matches) + 1))
-    if totals != (len(matches),) * len(matches) or indices != expected or declared != (len(matches),):
+    if totals != (len(matches),) * len(matches) or indices != expected or declared != len(matches):
         raise ValueError("invalid Slack thread body")
     return tuple(
         (
             match.group("ts"),
-            _message_text(rendered[match.end() : matches[index + 1].start() if index + 1 < len(matches) else None]),
+            _message_text(reply_text[match.end() : matches[index + 1].start() if index + 1 < len(matches) else None]),
         )
         for index, match in enumerate(matches)
     )
@@ -117,11 +118,15 @@ def parse_slack_thread(result: CallToolResult) -> SlackThread:
     parent: Final = _PARENT_HEADER.match(rendered)
     if parent is None:
         raise ValueError("invalid Slack thread body")
-    replies: Final = tuple(_REPLY_HEADER.finditer(rendered))
-    parent_tail: Final = rendered[parent.end() : replies[0].start() if replies else None]
-    if (not replies and not parent_tail.endswith(_NO_REPLIES)) or (replies and not parent_tail.endswith("\n\n")):
+    if rendered.endswith(_NO_REPLIES):
+        return SlackThread(parent.group("ts"), ())
+    sections: Final = tuple(_REPLIES_HEADER.finditer(rendered, parent.end()))
+    if len(sections) != 1:
         raise ValueError("invalid Slack thread body")
-    rows: Final = _reply_rows(rendered, replies) if replies else ()
+    section: Final = sections[0]
+    reply_text: Final = rendered[section.end() :]
+    replies: Final = tuple(_REPLY_HEADER.finditer(reply_text))
+    rows: Final = _reply_rows(reply_text, replies, int(section.group("declared")))
     timestamps: Final = (parent.group("ts"), *(timestamp for timestamp, _ in rows))
     if len(frozenset(timestamps)) != len(timestamps):
         raise ValueError("Slack response has duplicate message timestamps")
