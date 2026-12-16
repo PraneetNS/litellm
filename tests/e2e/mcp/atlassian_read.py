@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     from mcp.types import CallToolResult
 
 _SITE_ORIGIN: Final = re.compile(r"https://[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.atlassian\.net")
+_API_ISSUE_PATH: Final = re.compile(r"/ex/jira/[^/]+/rest/api/3/issue/[^/]+")
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -42,7 +43,7 @@ class Issue:
     site_origins: tuple[str, ...]
 
     def is_from(self, site_origin: str) -> bool:
-        return all(origin == site_origin for origin in self.site_origins)
+        return bool(self.site_origins) and all(origin == site_origin for origin in self.site_origins)
 
 
 class _IssueFields(BaseModel):
@@ -73,6 +74,16 @@ def _issue_origin(url: str) -> str:
     return origin
 
 
+def _self_origin(url: str) -> str | None:
+    parsed: Final = urlsplit(url)
+    origin: Final = f"{parsed.scheme}://{parsed.netloc.lower()}"
+    if origin != "https://api.atlassian.com":
+        return _issue_origin(url)
+    if not _API_ISSUE_PATH.fullmatch(parsed.path):
+        raise ValueError("invalid Jira issue URL")
+    return None
+
+
 def parse_atlassian_issue(result: CallToolResult) -> Issue:
     from mcp.types import TextContent
 
@@ -86,5 +97,7 @@ def parse_atlassian_issue(result: CallToolResult) -> Issue:
     ):
         raise ValueError("expected one completed Jira text result")
     issue: Final = _IssueBody.model_validate(json.loads(result.content[0].text, object_pairs_hook=_unique_fields))
-    origins: Final = tuple(_issue_origin(url) for url in (issue.self_url, issue.browse) if url is not None)
+    self_origin: Final = _self_origin(issue.self_url) if issue.self_url is not None else None
+    browse_origin: Final = _issue_origin(issue.browse) if issue.browse is not None else None
+    origins: Final = tuple(origin for origin in (self_origin, browse_origin) if origin is not None)
     return Issue(issue.key, issue.fields.summary, origins)
