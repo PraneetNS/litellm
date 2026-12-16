@@ -75,6 +75,8 @@ For Notion, supply `E2E_MCP_NOTION_` variables ending in `KEY`, `SERVER_ID`, `AL
 
 For Atlassian Rovo, supply `E2E_MCP_ATLASSIAN_` variables ending in `KEY`, `SERVER_ID`, `ALIAS`, `CLOUD_ID`, `ISSUE_KEY`, and `SUMMARY_MARKER`. Use the sandbox's `https://<site>.atlassian.net` origin for `CLOUD_ID` so the test can verify every returned issue URL. Seed the marker as the issue summary. The `getJiraIssue` name, `cloudId` and `issueIdOrKey` arguments, and Jira response envelope still need verification in the approved sandbox.
 
+For Slack, supply `E2E_MCP_SLACK_` variables ending in `KEY`, `SERVER_ID`, `ALIAS`, `CHANNEL_ID`, `THREAD_TS`, `REPLY_TS`, and `REPLY_MARKER`. Keep both timestamps as exact Slack strings. Seed the marker as the full text of a reply, not the parent message. The `slack_read_thread` name, `channel_id` and `message_ts` arguments, and response envelope still need verification in the approved sandbox.
+
 Run `pytest tests/e2e/mcp -m mcp_hosted --reruns 0` with every hosted fixture configured. A matching read proves gateway delivery. Fresh consent and upstream execution need separate observations.
 
 ## Codex compatibility table
