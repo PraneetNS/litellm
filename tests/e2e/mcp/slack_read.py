@@ -14,10 +14,12 @@ if TYPE_CHECKING:
 
 _TIMESTAMP_PATTERN: Final = r"[0-9]+\.[0-9]{6}"
 _PARENT_HEADER: Final = re.compile(
-    rf"\A=== THREAD PARENT MESSAGE ===\n"
+    rf"\A(?:Channel: [^\n]*\n\n)?=== THREAD PARENT MESSAGE ===\n"
     rf"From: [^\n]*\nTime: [^\n]*\nMessage TS: (?P<ts>{_TIMESTAMP_PATTERN})\n"
 )
-_REPLIES_HEADER: Final = re.compile(r"\n\n=== THREAD REPLIES \((?P<declared>[1-9][0-9]*) total\) ===\n\n")
+_REPLIES_HEADER: Final = re.compile(
+    r"\n\n=== THREAD REPLIES \((?P<declared>[1-9][0-9]*) of [1-9][0-9]* replies\) ===\n\n"
+)
 _REPLY_HEADER: Final = re.compile(
     rf"(?m)^--- Reply (?P<index>[1-9][0-9]*) of (?P<total>[1-9][0-9]*) ---\n"
     rf"From: [^\n]*\nTime: [^\n]*\nMessage TS: (?P<ts>{_TIMESTAMP_PATTERN})\n"
@@ -45,7 +47,8 @@ class Slack:
     def thread_request(self) -> ToolRequest:
         return ToolRequest(
             "slack_read_thread",
-            {"channel_id": self.channel_id, "message_ts": self.thread_ts, "response_format": "concise"},
+            {"channel_id": self.channel_id, "message_ts": self.thread_ts, "response_format": "detailed"},
+            optional=frozenset(("response_format",)),
             strict_result=True,
         )
 
@@ -83,7 +86,7 @@ def _rendered_text(raw: str) -> str:
 
 
 def _message_text(segment: str) -> str:
-    return segment.strip("\n")
+    return "\n".join(line.removeprefix("> ") for line in segment.strip("\n").split("\n"))
 
 
 def _reply_rows(reply_text: str, matches: tuple[re.Match[str], ...], declared: int) -> tuple[tuple[str, str], ...]:
