@@ -31,7 +31,7 @@ def test_rejects_a_marker_present_in_the_request() -> None:
 def test_reads_jira_issue_key_and_summary_without_optional_urls() -> None:
     issue: Final = parse_atlassian_issue(response({"key": ISSUE_KEY, "fields": {"summary": MARKER}}))
     assert issue == Issue(ISSUE_KEY, MARKER, ())
-    assert issue.is_from(CLOUD_ID)
+    assert not issue.is_from(CLOUD_ID)
 
 
 def test_preserves_the_actual_issue_key_even_when_summary_matches() -> None:
@@ -83,6 +83,14 @@ def test_accepts_oauth_self_and_uses_browse_for_site_identity() -> None:
     )
     assert issue == Issue(ISSUE_KEY, MARKER, (CLOUD_ID,))
     assert issue.is_from(CLOUD_ID)
+
+
+def test_oauth_self_alone_does_not_prove_site_identity() -> None:
+    issue: Final = parse_atlassian_issue(
+        response({"key": ISSUE_KEY, "fields": {"summary": MARKER}, "self": OAUTH_SELF})
+    )
+    assert issue == Issue(ISSUE_KEY, MARKER, ())
+    assert not issue.is_from(CLOUD_ID)
 
 
 def test_rejects_tool_error_even_when_key_and_summary_match() -> None:

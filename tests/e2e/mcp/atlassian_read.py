@@ -43,7 +43,7 @@ class Issue:
     site_origins: tuple[str, ...]
 
     def is_from(self, site_origin: str) -> bool:
-        return all(origin == site_origin for origin in self.site_origins)
+        return bool(self.site_origins) and all(origin == site_origin for origin in self.site_origins)
 
 
 class _IssueFields(BaseModel):
