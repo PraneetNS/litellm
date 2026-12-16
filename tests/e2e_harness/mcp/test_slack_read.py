@@ -5,41 +5,54 @@ from typing import Final
 import pytest
 from mcp.types import CallToolResult, TextContent
 from mcp_native_read import ToolRequest
-from slack_read import Slack, parse_slack_thread
+from slack_read import Slack, SlackThread, parse_slack_thread
 
 CHANNEL: Final = "C0123456789"
-OTHER_CHANNEL: Final = "C9876543210"
 THREAD: Final = "1700000000.000010"
 REPLY: Final = "1700000000.000021"
 OTHER_REPLY: Final = "1700000000.000022"
-OTHER_THREAD: Final = "1700000000.000011"
 MARKER: Final = "slack-reply-sentinel"
 
 
-def thread_body(
+def rendered_thread(
     *,
-    channel_id: str = CHANNEL,
     thread_ts: str = THREAD,
-    reply_ts: str = REPLY,
-    parent_text: str = "parent message",
-    reply_text: str = MARKER,
-) -> dict[str, object]:
-    return {
-        "channel_id": channel_id,
-        "messages": [
-            {"ts": thread_ts, "text": parent_text},
-            {"ts": reply_ts, "thread_ts": thread_ts, "text": reply_text},
-        ],
-    }
+    replies: tuple[tuple[str, str], ...] = ((REPLY, MARKER),),
+    wrapped: bool = True,
+) -> str:
+    parent: Final = (
+        "=== THREAD PARENT MESSAGE ===\n"
+        "From: Parent User (U0001)\n"
+        "Time: 2026-12-16 05:00:00 UTC\n"
+        f"Message TS: {thread_ts}\n"
+        "parent message"
+    )
+    if replies:
+        blocks: Final = "\n\n".join(
+            f"--- Reply {index} of {len(replies)} ---\n"
+            f"From: Reply User (U{index + 1:04d})\n"
+            "Time: 2026-12-16 05:01:00 UTC\n"
+            f"Message TS: {timestamp}\n"
+            f"{text}"
+            for index, (timestamp, text) in enumerate(replies, start=1)
+        )
+        messages: Final = f"{parent}\n\n=== THREAD REPLIES ({len(replies)} total) ===\n\n{blocks}\n"
+    else:
+        messages = f"{parent}\n\nNo thread messages\n"
+    return (
+        json.dumps({"messages": messages, "pagination_info": "There are no more messages in this thread.\n"})
+        if wrapped
+        else messages
+    )
 
 
-def response(body: object, *, is_error: bool = False) -> CallToolResult:
-    return CallToolResult(is_error=is_error, content=[TextContent(type="text", text=json.dumps(body))])
+def response(text: str, *, is_error: bool = False) -> CallToolResult:
+    return CallToolResult(is_error=is_error, content=[TextContent(type="text", text=text)])
 
 
 def test_request_sends_only_channel_and_exact_parent_timestamp() -> None:
     assert Slack(CHANNEL, THREAD, REPLY, MARKER).thread_request() == ToolRequest(
-        "slack_read_thread", {"channel_id": CHANNEL, "message_ts": "1700000000.000010"}, strict_result=True
+        "slack_read_thread", {"channel_id": CHANNEL, "message_ts": THREAD}, strict_result=True
     )
 
 
@@ -50,7 +63,8 @@ def test_request_sends_only_channel_and_exact_parent_timestamp() -> None:
         pytest.param(THREAD, REPLY, THREAD, "independent", id="marker-in-request"),
         pytest.param("1700000000.00001", REPLY, MARKER, "timestamp strings", id="truncated-parent"),
         pytest.param(THREAD, "1700000000.00002", MARKER, "timestamp strings", id="truncated-reply"),
-        pytest.param(THREAD, REPLY, " ", "expected a Slack channel and reply marker", id="blank-marker"),
+        pytest.param(THREAD, REPLY, " ", "single-line", id="blank-marker"),
+        pytest.param(THREAD, REPLY, "line one\nline two", "single-line", id="multiline-marker"),
     ],
 )
 def test_rejects_invalid_fixture(thread_ts: str, reply_ts: str, marker: str, reason: str) -> None:
@@ -58,132 +72,81 @@ def test_rejects_invalid_fixture(thread_ts: str, reply_ts: str, marker: str, rea
         Slack(CHANNEL, thread_ts, reply_ts, marker)
 
 
-def test_reads_reply_text_by_its_exact_timestamp() -> None:
-    thread: Final = parse_slack_thread(response(thread_body()))
-    assert (thread.channel_id, thread.thread_ts, thread.reply_text(REPLY)) == (CHANNEL, THREAD, MARKER)
-    assert thread.reply_text("1700000000.00002") is None
+@pytest.mark.parametrize("wrapped", [True, False], ids=["json-envelope", "rendered-text"])
+def test_reads_rendered_reply_by_exact_timestamp(wrapped: bool) -> None:
+    assert parse_slack_thread(response(rendered_thread(wrapped=wrapped))) == SlackThread(THREAD, ((REPLY, MARKER),))
 
 
-def test_preserves_the_actual_channel_when_the_reply_matches() -> None:
-    thread: Final = parse_slack_thread(response(thread_body(channel_id=OTHER_CHANNEL)))
-    assert (thread.channel_id, thread.reply_text(REPLY)) == (OTHER_CHANNEL, MARKER)
+def test_reads_multiple_replies_without_mixing_text() -> None:
+    thread: Final = parse_slack_thread(
+        response(rendered_thread(replies=((OTHER_REPLY, MARKER), (REPLY, "exact target"))))
+    )
+    assert thread.replies == ((OTHER_REPLY, MARKER), (REPLY, "exact target"))
+    assert thread.reply_text(REPLY) == "exact target"
 
 
-def test_preserves_the_actual_thread_when_the_reply_matches() -> None:
-    thread: Final = parse_slack_thread(response(thread_body(thread_ts=OTHER_THREAD)))
-    assert (thread.thread_ts, thread.reply_text(REPLY)) == (OTHER_THREAD, MARKER)
-
-
-def test_marker_on_a_reply_with_a_different_timestamp_does_not_match() -> None:
-    thread: Final = parse_slack_thread(response(thread_body(reply_ts=OTHER_REPLY)))
+def test_marker_on_a_different_reply_does_not_match_target_timestamp() -> None:
+    thread: Final = parse_slack_thread(response(rendered_thread(replies=((OTHER_REPLY, MARKER),))))
     assert thread.reply_text(REPLY) is None
 
 
-def test_marker_in_the_parent_is_not_a_reply() -> None:
-    thread: Final = parse_slack_thread(response(thread_body(parent_text=MARKER, reply_text="different text")))
+def test_marker_in_parent_is_not_a_reply() -> None:
+    text: Final = rendered_thread(replies=((REPLY, "different text"),)).replace("parent message", MARKER)
+    thread: Final = parse_slack_thread(response(text))
     assert thread.reply_text(THREAD) is None
     assert thread.reply_text(REPLY) == "different text"
 
 
-def test_same_reply_must_have_both_timestamp_and_marker() -> None:
-    thread: Final = parse_slack_thread(
-        response(
-            {
-                "channel_id": CHANNEL,
-                "messages": [
-                    {"ts": THREAD, "text": "parent"},
-                    {"ts": OTHER_REPLY, "thread_ts": THREAD, "text": MARKER},
-                    {"ts": REPLY, "thread_ts": THREAD, "text": "different text"},
-                ],
-            }
-        )
-    )
-    assert thread.reply_text(REPLY) == "different text"
-
-
 def test_parent_only_has_no_matching_reply() -> None:
-    thread: Final = parse_slack_thread(response({"channel_id": CHANNEL, "messages": [{"ts": THREAD, "text": MARKER}]}))
-    assert thread.reply_text(REPLY) is None
+    assert parse_slack_thread(response(rendered_thread(replies=()))) == SlackThread(THREAD, ())
 
 
 @pytest.mark.parametrize(
-    "fields,reason",
+    "text",
     [
-        pytest.param({"thread_ts": OTHER_THREAD}, "different thread", id="foreign-thread"),
-        pytest.param({"thread_ts": None}, "different thread", id="unbound-reply"),
-        pytest.param({"channel_id": OTHER_CHANNEL}, "different channel", id="foreign-channel"),
-        pytest.param({"ts": THREAD}, "duplicate message timestamps", id="duplicate-parent"),
+        pytest.param(rendered_thread().replace(f"Message TS: {REPLY}", f"Message TS: {THREAD}"), id="duplicate-ts"),
+        pytest.param(rendered_thread().replace("Reply 1 of 1", "Reply 2 of 2"), id="wrong-reply-index"),
+        pytest.param(
+            rendered_thread().replace("THREAD REPLIES (1 total)", "THREAD REPLIES (2 total)"), id="wrong-total"
+        ),
+        pytest.param(rendered_thread().replace("=== THREAD PARENT MESSAGE ===", "THREAD"), id="missing-parent-header"),
+        pytest.param(json.dumps({"channel_id": CHANNEL, "messages": []}), id="structured-api-echo"),
+        pytest.param("{", id="malformed-json"),
     ],
 )
-def test_rejects_a_contradictory_reply(fields: dict[str, object], reason: str) -> None:
-    body: Final = {
-        "channel_id": CHANNEL,
-        "messages": [
-            {"ts": THREAD, "text": "parent"},
-            {"ts": REPLY, "thread_ts": THREAD, "text": MARKER, **fields},
-        ],
-    }
-    with pytest.raises(ValueError, match=reason):
-        parse_slack_thread(response(body))
-
-
-def test_rejects_conflicting_thread_identity_in_envelope() -> None:
-    with pytest.raises(ValueError, match="conflicting thread timestamps"):
-        parse_slack_thread(response({**thread_body(), "thread_ts": OTHER_THREAD}))
-
-
-@pytest.mark.parametrize(
-    "body",
-    [
-        pytest.param({}, id="empty-object"),
-        pytest.param({"channel_id": CHANNEL, "messages": []}, id="empty-messages"),
-        pytest.param({"channel_id": CHANNEL, "message_ts": THREAD}, id="echoed-request"),
-        pytest.param({"channel_id": CHANNEL, "messages": [{"ts": 1700000000.000010, "text": MARKER}]}, id="numeric-ts"),
-        pytest.param({"channel_id": CHANNEL, "messages": [{"ts": THREAD}]}, id="missing-text"),
-        pytest.param({**thread_body(), "ok": False}, id="unsuccessful-body"),
-        pytest.param({**thread_body(), "ok": True, "error": MARKER}, id="error-in-success-body"),
-    ],
-)
-def test_rejects_invalid_thread_body(body: object) -> None:
-    with pytest.raises(ValueError, match="invalid Slack thread body"):
-        parse_slack_thread(response(body))
+def test_rejects_invalid_rendered_thread(text: str) -> None:
+    with pytest.raises(ValueError):
+        parse_slack_thread(response(text))
 
 
 @pytest.mark.parametrize(
     "result",
     [
-        pytest.param(response(thread_body(), is_error=True), id="tool-error"),
+        pytest.param(response(rendered_thread(), is_error=True), id="tool-error"),
         pytest.param(CallToolResult(content=[]), id="no-content"),
         pytest.param(
             CallToolResult.model_validate(
                 {
-                    "content": [{"type": "text", "text": json.dumps(thread_body())}],
-                    "structuredContent": {"channel_id": OTHER_CHANNEL},
+                    "content": [{"type": "text", "text": rendered_thread()}],
+                    "structuredContent": {"messages": "contradictory"},
                 }
             ),
             id="contradictory-structured-content",
         ),
     ],
 )
-def test_rejects_an_invalid_tool_envelope(result: CallToolResult) -> None:
+def test_rejects_invalid_tool_envelope(result: CallToolResult) -> None:
     with pytest.raises(ValueError, match="expected one completed Slack text result"):
         parse_slack_thread(result)
 
 
-@pytest.mark.parametrize(
-    "text",
-    [
-        pytest.param(MARKER, id="malformed-json"),
-        pytest.param(f'{{"channel_id":"{MARKER}",{json.dumps(thread_body())[1:]}', id="duplicate-field"),
-        pytest.param(json.dumps({**thread_body(), "channel_id": [MARKER]}), id="invalid-channel"),
-    ],
-)
-def test_invalid_response_diagnostics_hide_the_sentinel(text: str) -> None:
+def test_invalid_response_diagnostics_hide_the_sentinel() -> None:
+    text: Final = rendered_thread().replace("=== THREAD PARENT MESSAGE ===", MARKER)
     with pytest.raises(ValueError, match="invalid Slack thread body") as error:
-        parse_slack_thread(CallToolResult(content=[TextContent(type="text", text=text)]))
+        parse_slack_thread(response(text))
     assert MARKER not in "".join(traceback.format_exception(error.value))
 
 
 def test_fixture_and_response_representations_hide_the_marker() -> None:
     assert MARKER not in repr(Slack(CHANNEL, THREAD, REPLY, MARKER))
-    assert MARKER not in repr(parse_slack_thread(response(thread_body())))
+    assert MARKER not in repr(parse_slack_thread(response(rendered_thread())))

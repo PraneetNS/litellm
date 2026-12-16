@@ -34,8 +34,6 @@ def slack(client: McpClient) -> Iterator[tuple[Connection, Slack]]:
 def test_slack_native_read(slack: tuple[Connection, Slack]) -> None:
     connection, fixture = slack
     thread: Final = read_hosted("Slack", connection, fixture.thread_request(), parse_slack_thread)
-    if thread.channel_id != fixture.channel_id:
-        pytest.fail("Slack returned a different channel", pytrace=False)
     if thread.thread_ts != fixture.thread_ts:
         pytest.fail("Slack returned a different thread", pytrace=False)
     if thread.reply_text(fixture.reply_ts) != fixture.marker:
