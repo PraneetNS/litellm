@@ -73,7 +73,7 @@ For GitHub, supply `E2E_MCP_GITHUB_` variables ending in `KEY`, `SERVER_ID`, `AL
 
 For Notion, supply `E2E_MCP_NOTION_` variables ending in `KEY`, `SERVER_ID`, `ALIAS`, `PAGE_ID`, and `PARAGRAPH_MARKER`. Use a lowercase page ID and seed one plain-text body paragraph with the marker. Keep the marker out of the title and request. The `notion-fetch` name, `id` argument, and text envelope still need verification in the approved sandbox.
 
-For Atlassian Rovo, supply `E2E_MCP_ATLASSIAN_` variables ending in `KEY`, `SERVER_ID`, `ALIAS`, `CLOUD_ID`, `ISSUE_KEY`, and `SUMMARY_MARKER`. Use the sandbox's `https://<site>.atlassian.net` origin for `CLOUD_ID` so the test can verify every returned issue URL. Seed the marker as the issue summary. The `getJiraIssue` name, `cloudId` and `issueIdOrKey` arguments, and Jira response envelope still need verification in the approved sandbox.
+For Atlassian Rovo, supply `E2E_MCP_ATLASSIAN_` variables ending in `KEY`, `SERVER_ID`, `ALIAS`, `CLOUD_ID`, `ISSUE_KEY`, and `SUMMARY_MARKER`. Use the sandbox's `https://<site>.atlassian.net` origin for `CLOUD_ID`. The test requires at least one site-hosted `self` or `browse` URL and verifies every site-hosted origin. OAuth API `self` links are validated separately and do not prove site identity. Seed the marker as the issue summary. The `getJiraIssue` name, `cloudId` and `issueIdOrKey` arguments, and Jira response envelope still need verification in the approved sandbox.
 
 Run `pytest tests/e2e/mcp -m mcp_hosted --reruns 0` with every hosted fixture configured. A matching read proves gateway delivery. Fresh consent and upstream execution need separate observations.
 
